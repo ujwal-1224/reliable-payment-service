@@ -10,9 +10,16 @@ const logger = require('./utils/logger');
 const { connectDB, disconnectDB } = require('./config/db');
 const { disconnectRedis } = require('./config/redis');
 const ledgerService = require('./services/ledger.service');
+const { closeAllQueues } = require('./jobs/queues');
+const { createWebhookWorker } = require('./jobs/workers/webhookWorker');
+const { createNotificationWorker } = require('./jobs/workers/notificationWorker');
+const { startWebhookSweeper } = require('./jobs/workers/webhookSweeper');
 const app = require('./app');
 
 let server;
+let webhookWorkerHandle;
+let notificationWorkerHandle;
+let sweeperHandle;
 
 const startServer = async () => {
   try {
@@ -21,6 +28,12 @@ const startServer = async () => {
 
     // Seed system ledger accounts (platform_fee, provider_clearing)
     await ledgerService.ensureSystemAccounts();
+
+    // Start BullMQ background workers and stale-event sweeper
+    webhookWorkerHandle = createWebhookWorker();
+    notificationWorkerHandle = createNotificationWorker();
+    sweeperHandle = startWebhookSweeper();
+    logger.info('✅ BullMQ workers and webhook sweeper started');
 
     // Start listening
     server = app.listen(env.port, () => {
@@ -39,6 +52,10 @@ const gracefulShutdown = async (signal) => {
     server.close(async () => {
       logger.info('HTTP server closed.');
       try {
+        if (sweeperHandle) sweeperHandle.stop();
+        if (webhookWorkerHandle) await webhookWorkerHandle.close();
+        if (notificationWorkerHandle) await notificationWorkerHandle.close();
+        await closeAllQueues();
         await disconnectDB();
         await disconnectRedis();
         logger.info('Cleanup complete. Exiting process.');

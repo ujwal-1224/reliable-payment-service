@@ -9,6 +9,7 @@ const authRoutes = require('./routes/auth.routes');
 const paymentRoutes = require('./routes/payment.routes');
 const ledgerRoutes = require('./routes/ledger.routes');
 const webhookRoutes = require('./routes/webhook.routes');
+const jobRoutes = require('./routes/job.routes');
 const errorHandler = require('./middlewares/errorHandler');
 const AppError = require('./utils/AppError');
 
@@ -47,6 +48,7 @@ app.use('/api/auth', authRoutes);
 app.use('/api/payments', paymentRoutes);
 app.use('/api/ledger', ledgerRoutes);
 app.use('/api/webhooks', webhookRoutes);
+app.use('/api/jobs', jobRoutes);
 
 // Catch-all route for unhandled requests
 app.all('*', (req, res, next) => {

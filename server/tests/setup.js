@@ -13,6 +13,7 @@ const Account = require('../src/models/Account');
 const LedgerEntry = require('../src/models/LedgerEntry');
 const WebhookEvent = require('../src/models/WebhookEvent');
 const providerService = require('../src/services/provider.service');
+const { closeAllQueues } = require('../src/jobs/queues');
 
 let replSet;
 let mockOrderSeq = 0;
@@ -77,6 +78,7 @@ afterEach(async () => {
 });
 
 afterAll(async () => {
+  await closeAllQueues();
   if (mongoose.connection.readyState !== 0) {
     await mongoose.disconnect();
   }

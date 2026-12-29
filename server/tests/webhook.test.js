@@ -7,6 +7,14 @@ const WebhookEvent = require('../src/models/WebhookEvent');
 const LedgerEntry = require('../src/models/LedgerEntry');
 const providerService = require('../src/services/provider.service');
 const paymentService = require('../src/services/payment.service');
+const webhookService = require('../src/services/webhook.service');
+const { createWebhookWorker } = require('../src/jobs/workers/webhookWorker');
+const {
+  getWebhookQueue,
+  getNotificationQueue,
+  getDeadLetterQueue,
+  closeAllQueues,
+} = require('../src/jobs/queues');
 
 const signPayload = (rawJsonString, secret = env.razorpay.webhookSecret) => {
   return crypto.createHmac('sha256', secret).update(rawJsonString).digest('hex');
@@ -39,6 +47,16 @@ const buildPaymentEvent = (eventType, { orderId, paymentId, amount = 5000 }) => 
   },
 });
 
+const waitForCondition = async (checkFn, { timeoutMs = 8000, intervalMs = 50 } = {}) => {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    const result = await checkFn();
+    if (result) return result;
+    await new Promise((r) => setTimeout(r, intervalMs));
+  }
+  throw new Error('Timed out waiting for async webhook condition');
+};
+
 const registerUser = async (email = 'wh-user@example.com') => {
   const res = await request(app).post('/api/auth/register').send({
     name: 'Webhook User',
@@ -48,15 +66,40 @@ const registerUser = async (email = 'wh-user@example.com') => {
   return res.body.data.token;
 };
 
-describe('Stage 5 Checkpoint: Provider Integration & Webhooks', () => {
+describe('Stage 5 & 6 Checkpoint: Provider Integration & Async Webhooks', () => {
   let token;
+  let workerHandle;
+
+  beforeAll(() => {
+    workerHandle = createWebhookWorker({
+      backoffBaseMs: 50,
+      concurrency: 3,
+    });
+  });
+
+  afterAll(async () => {
+    if (workerHandle) {
+      await workerHandle.close();
+    }
+    await Promise.all([
+      getWebhookQueue().obliterate({ force: true }),
+      getNotificationQueue().obliterate({ force: true }),
+      getDeadLetterQueue().obliterate({ force: true }),
+    ]);
+    await closeAllQueues();
+  });
 
   beforeEach(async () => {
     token = await registerUser();
   });
 
-  afterEach(() => {
+  afterEach(async () => {
     jest.restoreAllMocks();
+    await Promise.all([
+      getWebhookQueue().drain(true),
+      getNotificationQueue().drain(true),
+      getDeadLetterQueue().drain(true),
+    ]);
   });
 
   describe('Provider Order Creation, Capture & Refund Calls', () => {
@@ -81,7 +124,7 @@ describe('Stage 5 Checkpoint: Provider Integration & Webhooks', () => {
 
       const payment = createRes.body.data.payment;
 
-      // Authorize via webhook
+      // Authorize via async webhook and wait for worker completion
       const authRes = await sendSignedWebhook(
         buildPaymentEvent('payment.authorized', {
           orderId: payment.providerOrderId,
@@ -91,6 +134,12 @@ describe('Stage 5 Checkpoint: Provider Integration & Webhooks', () => {
         'evt_auth_100'
       );
       expect(authRes.status).toBe(200);
+      expect(authRes.body.data.queued).toBe(true);
+
+      await waitForCondition(async () => {
+        const p = await Payment.findById(payment._id);
+        return p.status === 'authorized';
+      });
 
       // Capture via API -> calls providerService.capturePayment
       const capRes = await request(app)
@@ -138,7 +187,7 @@ describe('Stage 5 Checkpoint: Provider Integration & Webhooks', () => {
       const payment = createRes.body.data.payment;
 
       // Authorize first
-      const authRes = await sendSignedWebhook(
+      await sendSignedWebhook(
         buildPaymentEvent('payment.authorized', {
           orderId: payment.providerOrderId,
           paymentId: 'pay_rzp_5x',
@@ -146,7 +195,11 @@ describe('Stage 5 Checkpoint: Provider Integration & Webhooks', () => {
         }),
         'evt_auth_5x'
       );
-      expect(authRes.status).toBe(200);
+
+      await waitForCondition(async () => {
+        const p = await Payment.findById(payment._id);
+        return p.status === 'authorized';
+      });
 
       // Replay payment.captured 5 times with the same eventId
       const capturePayload = buildPaymentEvent('payment.captured', {
@@ -155,33 +208,32 @@ describe('Stage 5 Checkpoint: Provider Integration & Webhooks', () => {
         amount: 2000,
       });
 
-      const results = [];
-      for (let i = 0; i < 5; i += 1) {
-        results.push(await sendSignedWebhook(capturePayload, 'evt_cap_replay_5x'));
-      }
+      const results = await Promise.all(
+        Array.from({ length: 5 }, () => sendSignedWebhook(capturePayload, 'evt_cap_replay_5x'))
+      );
 
       results.forEach((r) => expect(r.status).toBe(200));
-      expect(results[0].body.data.processed).toBe(true);
-      for (let i = 1; i < 5; i += 1) {
-        expect(results[i].body.data.duplicate).toBe(true);
-      }
+
+      await waitForCondition(async () => {
+        const evt = await WebhookEvent.findOne({ eventId: 'evt_cap_replay_5x' });
+        return evt && evt.status === 'processed' && evt.processedAt;
+      });
+
+      // Replay once more after already processed -> immediate duplicate response
+      const lateReplay = await sendSignedWebhook(capturePayload, 'evt_cap_replay_5x');
+      expect(lateReplay.status).toBe(200);
+      expect(lateReplay.body.data.duplicate).toBe(true);
+      expect(lateReplay.body.data.queued).toBe(false);
 
       const dbPayment = await Payment.findById(payment._id);
       expect(dbPayment.status).toBe('captured');
-      expect(dbPayment.statusHistory).toHaveLength(3); // created, authorized, captured
-
-      // Shared executeTransition wrote the 5 capture ledger entries exactly once
-      const ledgerCount = await LedgerEntry.countDocuments({ paymentId: payment._id });
-      expect(ledgerCount).toBe(5);
-
-      const eventDoc = await WebhookEvent.findOne({ eventId: 'evt_cap_replay_5x' });
-      expect(eventDoc.status).toBe('processed');
-      expect(eventDoc.processedAt).toBeInstanceOf(Date);
+      expect(dbPayment.statusHistory).toHaveLength(3);
+      expect(await LedgerEntry.countDocuments({ paymentId: payment._id })).toBe(5);
     });
   });
 
   describe('Out-of-Order Webhooks & Crash Recovery Path', () => {
-    it('should reject out-of-order payment.captured (500) until payment.authorized arrives, then succeed on retry', async () => {
+    it('should retry out-of-order payment.captured via BullMQ backoff and succeed once payment.authorized arrives', async () => {
       const createRes = await request(app)
         .post('/api/payments')
         .set('Authorization', `Bearer ${token}`)
@@ -190,26 +242,24 @@ describe('Stage 5 Checkpoint: Provider Integration & Webhooks', () => {
 
       const payment = createRes.body.data.payment;
 
-      const capturePayload = buildPaymentEvent('payment.captured', {
-        orderId: payment.providerOrderId,
-        paymentId: 'pay_rzp_ooo',
-        amount: 3000,
-      });
+      // 1. Out-of-order capture arrives first -> returns 200 immediately, BullMQ retries in background
+      const earlyCapture = await sendSignedWebhook(
+        buildPaymentEvent('payment.captured', {
+          orderId: payment.providerOrderId,
+          paymentId: 'pay_rzp_ooo',
+          amount: 3000,
+        }),
+        'evt_ooo_cap_1'
+      );
+      expect(earlyCapture.status).toBe(200);
+      expect(earlyCapture.body.data.queued).toBe(true);
 
-      // 1. Out-of-order capture arrives before authorized -> returns 500 retriable error
-      const earlyCapture = await sendSignedWebhook(capturePayload, 'evt_ooo_cap_1');
-      expect(earlyCapture.status).toBe(500);
-      expect(earlyCapture.body.errorCode).toBe('OUT_OF_ORDER_WEBHOOK');
+      // Verify processEvent directly throws OUT_OF_ORDER_WEBHOOK while status is still created
+      await expect(webhookService.processEvent('evt_ooo_cap_1')).rejects.toThrow(
+        /Out-of-order webhook/
+      );
 
-      // Transaction rolled back: payment still created, processedAt still null
-      const afterEarly = await Payment.findById(payment._id);
-      expect(afterEarly.status).toBe('created');
-      const earlyEventDoc = await WebhookEvent.findOne({ eventId: 'evt_ooo_cap_1' });
-      expect(earlyEventDoc.status).toBe('pending');
-      expect(earlyEventDoc.processedAt).toBeNull();
-      expect(await LedgerEntry.countDocuments({ paymentId: payment._id })).toBe(0);
-
-      // 2. Authorized webhook arrives -> succeeds
+      // 2. Authorized webhook arrives
       const authRes = await sendSignedWebhook(
         buildPaymentEvent('payment.authorized', {
           orderId: payment.providerOrderId,
@@ -220,18 +270,14 @@ describe('Stage 5 Checkpoint: Provider Integration & Webhooks', () => {
       );
       expect(authRes.status).toBe(200);
 
-      // 3. Provider retries the same payment.captured eventId -> now succeeds!
-      const retryCapture = await sendSignedWebhook(capturePayload, 'evt_ooo_cap_1');
-      expect(retryCapture.status).toBe(200);
-      expect(retryCapture.body.data.status).toBe('captured');
+      // 3. BullMQ retries evt_ooo_cap_1 automatically and converges to captured + 5 ledger entries
+      await waitForCondition(async () => {
+        const p = await Payment.findById(payment._id);
+        const evt = await WebhookEvent.findOne({ eventId: 'evt_ooo_cap_1' });
+        return p.status === 'captured' && evt && evt.status === 'processed';
+      });
 
-      const finalPayment = await Payment.findById(payment._id);
-      expect(finalPayment.status).toBe('captured');
       expect(await LedgerEntry.countDocuments({ paymentId: payment._id })).toBe(5);
-
-      const finalEventDoc = await WebhookEvent.findOne({ eventId: 'evt_ooo_cap_1' });
-      expect(finalEventDoc.status).toBe('processed');
-      expect(finalEventDoc.processedAt).toBeInstanceOf(Date);
     });
 
     it('should recover via payment.refunded webhook when provider refund succeeded but DB commit failed', async () => {
@@ -251,6 +297,8 @@ describe('Stage 5 Checkpoint: Provider Integration & Webhooks', () => {
         }),
         'evt_rec_auth_1'
       );
+
+      await waitForCondition(async () => (await Payment.findById(payment._id)).status === 'authorized');
 
       await request(app)
         .post(`/api/payments/${payment._id}/capture`)
@@ -279,10 +327,10 @@ describe('Stage 5 Checkpoint: Provider Integration & Webhooks', () => {
         }),
         'evt_rec_refund_1'
       );
-
       expect(webhookRecovery.status).toBe(200);
-      expect((await Payment.findById(payment._id)).status).toBe('refunded');
-      expect(await LedgerEntry.countDocuments({ paymentId: payment._id })).toBe(10); // 5 capture + 5 refund
+
+      await waitForCondition(async () => (await Payment.findById(payment._id)).status === 'refunded');
+      expect(await LedgerEntry.countDocuments({ paymentId: payment._id })).toBe(10);
     });
   });
 });

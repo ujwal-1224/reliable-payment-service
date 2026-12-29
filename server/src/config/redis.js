@@ -1,11 +1,9 @@
 /**
  * Redis Connection
  *
- * Creates a shared Redis connection for BullMQ job queues.
- * Wired up in Stage 1, actively used starting in Stage 6.
- *
- * WHY ioredis: BullMQ requires ioredis (not the `redis` package).
- * We export the connection so BullMQ queues and workers can share it.
+ * Provides both a shared Redis singleton (for queues) and a factory
+ * createRedisConnection() (for BullMQ Workers, which use blocking commands
+ * and require dedicated connections).
  */
 
 const Redis = require('ioredis');
@@ -14,31 +12,41 @@ const logger = require('../utils/logger');
 let connection = null;
 
 /**
- * Get or create the Redis connection singleton.
+ * Create a new ioredis connection configured for BullMQ.
+ * @param {string} url - Redis connection URL
+ * @returns {Redis}
+ */
+const createRedisConnection = (url) => {
+  const client = new Redis(url, {
+    maxRetriesPerRequest: null, // Required by BullMQ
+    enableReadyCheck: false,
+  });
+
+  client.on('error', (err) => {
+    logger.error(`❌ Redis error: ${err.message}`);
+  });
+
+  return client;
+};
+
+/**
+ * Get or create the shared Redis connection singleton.
  * @param {string} url - Redis connection URL
  * @returns {Redis} ioredis connection instance
  */
 const getRedisConnection = (url) => {
   if (connection) return connection;
 
-  connection = new Redis(url, {
-    maxRetriesPerRequest: null, // Required by BullMQ
-    enableReadyCheck: false,
-  });
-
+  connection = createRedisConnection(url);
   connection.on('connect', () => {
     logger.info('✅ Redis connected');
-  });
-
-  connection.on('error', (err) => {
-    logger.error(`❌ Redis error: ${err.message}`);
   });
 
   return connection;
 };
 
 /**
- * Disconnect Redis. Used in graceful shutdown.
+ * Disconnect the shared Redis singleton. Used in graceful shutdown.
  */
 const disconnectRedis = async () => {
   if (connection) {
@@ -48,5 +56,8 @@ const disconnectRedis = async () => {
   }
 };
 
-module.exports = { getRedisConnection, disconnectRedis };
-
+module.exports = {
+  createRedisConnection,
+  getRedisConnection,
+  disconnectRedis,
+};

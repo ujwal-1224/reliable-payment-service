@@ -18,6 +18,7 @@ const Payment = require('../models/Payment');
 const paymentService = require('./payment.service');
 const AppError = require('../utils/AppError');
 const { PAYMENT_STATUS } = require('../utils/constants');
+const { enqueueWebhookEvent } = require('../jobs/queues');
 
 const EVENT_STATUS_MAP = {
   'payment.authorized': PAYMENT_STATUS.AUTHORIZED,
@@ -181,8 +182,9 @@ const processEvent = async (eventId) => {
 };
 
 /**
- * Record an incoming Razorpay webhook (with signature check + dedup) and process it
- * synchronously (Stage 5). Stage 6 swaps synchronous processing for BullMQ enqueue.
+ * Record an incoming Razorpay webhook (with signature check + dedup) and enqueue
+ * it asynchronously into BullMQ with jobId = eventId so the HTTP endpoint
+ * acknowledges with 200 immediately.
  */
 const handleRazorpayWebhook = async ({ rawBody, signature, eventId, body }) => {
   verifySignature(rawBody, signature);
@@ -190,6 +192,8 @@ const handleRazorpayWebhook = async ({ rawBody, signature, eventId, body }) => {
   if (!body || !body.event) {
     throw new AppError('Webhook payload must include an event type', 400, 'INVALID_WEBHOOK_PAYLOAD');
   }
+
+  let isDuplicate = false;
 
   try {
     await WebhookEvent.create({
@@ -201,18 +205,30 @@ const handleRazorpayWebhook = async ({ rawBody, signature, eventId, body }) => {
     });
   } catch (err) {
     if (err.code === 11000) {
+      isDuplicate = true;
       const existing = await WebhookEvent.findOne({ eventId });
-      if (existing && existing.status === 'processed') {
-        return { duplicate: true, eventId, status: 'already_processed' };
+      if (existing && (existing.processedAt || existing.status === 'processed')) {
+        return {
+          duplicate: true,
+          queued: false,
+          eventId,
+          status: 'already_processed',
+        };
       }
-      // If existing event is still pending/failed (e.g., provider retrying an
-      // out-of-order event), allow processEvent() below to retry it.
+      // If still pending/failed, ensure a BullMQ job is queued (jobId=eventId deduplicates)
     } else {
       throw err;
     }
   }
 
-  return exports.processEvent(eventId);
+  await enqueueWebhookEvent(eventId, body.event);
+
+  return {
+    duplicate: isDuplicate,
+    queued: true,
+    eventId,
+    status: 'pending',
+  };
 };
 
 exports.EVENT_STATUS_MAP = EVENT_STATUS_MAP;
