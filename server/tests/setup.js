@@ -11,8 +11,11 @@ const User = require('../src/models/User');
 const Payment = require('../src/models/Payment');
 const Account = require('../src/models/Account');
 const LedgerEntry = require('../src/models/LedgerEntry');
+const WebhookEvent = require('../src/models/WebhookEvent');
+const providerService = require('../src/services/provider.service');
 
 let replSet;
+let mockOrderSeq = 0;
 
 beforeAll(async () => {
   // Start in-memory replica set (1 node is sufficient for transaction support)
@@ -29,7 +32,40 @@ beforeAll(async () => {
     Payment.init(),
     Account.init(),
     LedgerEntry.init(),
+    WebhookEvent.init(),
   ]);
+});
+
+beforeEach(() => {
+  // Default Razorpay provider stubs so tests run offline without real API calls.
+  // Individual tests can override these with jest.spyOn(providerService, ...).
+  jest.spyOn(providerService, 'createOrder').mockImplementation(async ({ amount, currency }) => ({
+    id: `order_test_${++mockOrderSeq}`,
+    amount,
+    currency,
+    status: 'created',
+  }));
+
+  jest.spyOn(providerService, 'capturePayment').mockImplementation(async (id, amount, currency) => ({
+    id,
+    amount,
+    currency,
+    status: 'captured',
+  }));
+
+  jest.spyOn(providerService, 'refundPayment').mockImplementation(async (id, amount) => ({
+    id: `rfnd_test_${mockOrderSeq}`,
+    payment_id: id,
+    amount,
+    status: 'processed',
+  }));
+
+  jest.spyOn(providerService, 'fetchPayment').mockImplementation(async (id) => ({
+    id,
+    status: 'captured',
+  }));
+
+  jest.spyOn(providerService, 'fetchPayments').mockResolvedValue({ items: [] });
 });
 
 afterEach(async () => {

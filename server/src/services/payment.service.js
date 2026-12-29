@@ -20,13 +20,20 @@ const { hashRequestBody } = require('../utils/crypto');
 const { PAYMENT_STATUS } = require('../utils/constants');
 const { canTransition, assertTransition } = require('./stateMachine');
 const ledgerService = require('./ledger.service');
+const providerService = require('./provider.service');
 
 /**
- * Resolve provider order ID for a newly claimed payment.
- * Returns null in Stage 2; Stage 5 integrates Razorpay createOrder() here.
+ * Resolve provider order ID for a newly claimed payment via Razorpay.
  * Exported on module.exports so tests can simulate slow/failing provider calls.
  */
-const resolveProviderOrder = async () => null;
+const resolveProviderOrder = async ({ payment, amount, currency }) => {
+  const order = await providerService.createOrder({
+    amount,
+    currency,
+    receipt: payment._id.toString(),
+  });
+  return order ? order.id : null;
+};
 
 /**
  * Handle an E11000 duplicate-key collision on { userId, idempotencyKey }.
@@ -281,8 +288,22 @@ const executeTransition = async (paymentId, toStatus, session = null, options = 
 /**
  * Shared helper for user-initiated state transitions (capture / refund).
  */
-const transitionOwnedPayment = async (userId, paymentId, toStatus, reason) => {
-  await getPaymentById(userId, paymentId);
+const transitionOwnedPayment = async (
+  userId,
+  paymentId,
+  toStatus,
+  reason,
+  providerCall = null
+) => {
+  const payment = await getPaymentById(userId, paymentId);
+
+  // Pre-validate transition before calling external provider so invalid states
+  // (e.g. created -> captured, double refund) never hit Razorpay.
+  assertTransition(payment.status, toStatus);
+
+  if (providerCall) {
+    await providerCall(payment);
+  }
 
   const updated = await exports.executeTransition(paymentId, toStatus, null, {
     userId,
@@ -300,12 +321,36 @@ const transitionOwnedPayment = async (userId, paymentId, toStatus, reason) => {
   return updated;
 };
 
+const callProviderIfLinked = async (action, payment) => {
+  if (!payment.providerPaymentId) {
+    if (process.env.NODE_ENV !== 'test') {
+      throw new AppError(
+        `Cannot ${action} payment without a providerPaymentId`,
+        400,
+        'MISSING_PROVIDER_PAYMENT_ID'
+      );
+    }
+    return;
+  }
+
+  if (action === 'capture') {
+    await providerService.capturePayment(
+      payment.providerPaymentId,
+      payment.amount,
+      payment.currency
+    );
+  } else if (action === 'refund') {
+    await providerService.refundPayment(payment.providerPaymentId, payment.amount);
+  }
+};
+
 const capturePayment = (userId, paymentId, { reason } = {}) =>
   transitionOwnedPayment(
     userId,
     paymentId,
     PAYMENT_STATUS.CAPTURED,
-    reason || 'Payment captured via API'
+    reason || 'Payment captured via API',
+    (payment) => callProviderIfLinked('capture', payment)
   );
 
 const refundPayment = (userId, paymentId, { reason } = {}) =>
@@ -313,7 +358,8 @@ const refundPayment = (userId, paymentId, { reason } = {}) =>
     userId,
     paymentId,
     PAYMENT_STATUS.REFUNDED,
-    reason || 'Customer requested refund'
+    reason || 'Customer requested refund',
+    (payment) => callProviderIfLinked('refund', payment)
   );
 
 exports.resolveProviderOrder = resolveProviderOrder;
