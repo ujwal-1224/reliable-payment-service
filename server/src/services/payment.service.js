@@ -19,6 +19,7 @@ const AppError = require('../utils/AppError');
 const { hashRequestBody } = require('../utils/crypto');
 const { PAYMENT_STATUS } = require('../utils/constants');
 const { canTransition, assertTransition } = require('./stateMachine');
+const ledgerService = require('./ledger.service');
 
 /**
  * Resolve provider order ID for a newly claimed payment.
@@ -100,8 +101,13 @@ const createPayment = async (userId, idempotencyKey, body) => {
     throw err;
   }
 
-  // Key is now claimed in MongoDB; resolve provider order (if any) and finalize savedResponse
+  // Key is now claimed in MongoDB; ensure accounts exist, resolve provider order, and finalize savedResponse
   try {
+    await Promise.all([
+      ledgerService.ensureSystemAccounts([currency]),
+      ledgerService.ensureUserAccounts(userId, [currency]),
+    ]);
+
     const providerOrderId = await exports.resolveProviderOrder({
       payment: claimedPayment,
       amount,
@@ -259,6 +265,13 @@ const executeTransition = async (paymentId, toStatus, session = null, options = 
 
     if (!updated) {
       return null;
+    }
+
+    // Write balanced double-entry ledger entries inside the SAME transaction
+    if (toStatus === PAYMENT_STATUS.CAPTURED) {
+      await ledgerService.recordCaptureEntries(updated, txSession);
+    } else if (toStatus === PAYMENT_STATUS.REFUNDED) {
+      await ledgerService.recordRefundReversalEntries(updated, txSession);
     }
 
     return updated;

@@ -9,6 +9,7 @@ const env = require('./config/env');
 const logger = require('./utils/logger');
 const { connectDB, disconnectDB } = require('./config/db');
 const { disconnectRedis } = require('./config/redis');
+const ledgerService = require('./services/ledger.service');
 const app = require('./app');
 
 let server;
@@ -17,6 +18,9 @@ const startServer = async () => {
   try {
     // Connect to MongoDB replica set
     await connectDB(env.mongoUri);
+
+    // Seed system ledger accounts (platform_fee, provider_clearing)
+    await ledgerService.ensureSystemAccounts();
 
     // Start listening
     server = app.listen(env.port, () => {

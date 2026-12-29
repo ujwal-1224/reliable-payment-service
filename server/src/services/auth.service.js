@@ -8,6 +8,7 @@ const jwt = require('jsonwebtoken');
 const User = require('../models/User');
 const AppError = require('../utils/AppError');
 const env = require('../config/env');
+const ledgerService = require('./ledger.service');
 
 const generateToken = (user) => {
   return jwt.sign(
@@ -35,6 +36,8 @@ const register = async ({ email, password, name, role }) => {
     name,
     role,
   });
+
+  await ledgerService.ensureUserAccounts(user._id);
 
   const token = generateToken(user);
 
