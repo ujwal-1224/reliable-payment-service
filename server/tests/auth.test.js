@@ -110,6 +110,7 @@ describe('Stage 1 Checkpoint: Auth & MongoDB Multi-Document Transactions', () =>
         .set('Authorization', `Bearer ${token}`);
 
       expect(meRes.status).toBe(200);
+      expect(meRes.body.data.user.name).toBe('Bob Smith');
       expect(meRes.body.data.user.email).toBe('bob@example.com');
       expect(meRes.body.data.user.role).toBe('admin');
     });

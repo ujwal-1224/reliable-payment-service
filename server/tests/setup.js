@@ -8,6 +8,7 @@
 const { MongoMemoryReplSet } = require('mongodb-memory-server');
 const mongoose = require('mongoose');
 const User = require('../src/models/User');
+const Payment = require('../src/models/Payment');
 
 let replSet;
 
@@ -21,7 +22,7 @@ beforeAll(async () => {
   await mongoose.connect(uri);
 
   // Ensure indexes are built before running test assertions
-  await User.init();
+  await Promise.all([User.init(), Payment.init()]);
 });
 
 afterEach(async () => {

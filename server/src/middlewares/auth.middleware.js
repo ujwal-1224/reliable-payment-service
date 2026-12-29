@@ -2,7 +2,7 @@
  * Authentication Middleware
  *
  * Verifies JWT token from Authorization header (Bearer <token>).
- * Attaches decoded user payload ({ id, email, role }) to req.user.
+ * Attaches decoded user payload ({ id, name, email, role }) to req.user.
  */
 
 const jwt = require('jsonwebtoken');
@@ -41,6 +41,7 @@ const protect = async (req, res, next) => {
     // Attach user information to request
     req.user = {
       id: currentUser._id.toString(),
+      name: currentUser.name,
       email: currentUser.email,
       role: currentUser.role,
     };
