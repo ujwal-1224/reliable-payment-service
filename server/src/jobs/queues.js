@@ -113,6 +113,22 @@ const enqueueNotification = async ({ paymentId, status, eventType }) => {
 };
 
 /**
+ * Enqueue an on-demand reconciliation job.
+ */
+const enqueueReconciliationJob = async ({
+  rangeStart,
+  rangeEnd,
+  triggeredBy = 'manual',
+} = {}) => {
+  const queue = getReconciliationQueue();
+  return queue.add('run-reconciliation', {
+    rangeStart,
+    rangeEnd,
+    triggeredBy,
+  });
+};
+
+/**
  * Close all open queue instances and their shared Redis connection.
  */
 const closeAllQueues = async () => {
@@ -136,5 +152,6 @@ module.exports = {
   getReconciliationQueue,
   enqueueWebhookEvent,
   enqueueNotification,
+  enqueueReconciliationJob,
   closeAllQueues,
 };

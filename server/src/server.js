@@ -14,11 +14,16 @@ const { closeAllQueues } = require('./jobs/queues');
 const { createWebhookWorker } = require('./jobs/workers/webhookWorker');
 const { createNotificationWorker } = require('./jobs/workers/notificationWorker');
 const { startWebhookSweeper } = require('./jobs/workers/webhookSweeper');
+const {
+  createReconciliationWorker,
+  scheduleReconciliationJob,
+} = require('./jobs/workers/reconciliationWorker');
 const app = require('./app');
 
 let server;
 let webhookWorkerHandle;
 let notificationWorkerHandle;
+let reconciliationWorkerHandle;
 let sweeperHandle;
 
 const startServer = async () => {
@@ -32,8 +37,10 @@ const startServer = async () => {
     // Start BullMQ background workers and stale-event sweeper
     webhookWorkerHandle = createWebhookWorker();
     notificationWorkerHandle = createNotificationWorker();
+    reconciliationWorkerHandle = createReconciliationWorker();
+    await scheduleReconciliationJob();
     sweeperHandle = startWebhookSweeper();
-    logger.info('✅ BullMQ workers and webhook sweeper started');
+    logger.info('✅ BullMQ workers, reconciliation schedule, and webhook sweeper started');
 
     // Start listening
     server = app.listen(env.port, () => {
@@ -55,6 +62,7 @@ const gracefulShutdown = async (signal) => {
         if (sweeperHandle) sweeperHandle.stop();
         if (webhookWorkerHandle) await webhookWorkerHandle.close();
         if (notificationWorkerHandle) await notificationWorkerHandle.close();
+        if (reconciliationWorkerHandle) await reconciliationWorkerHandle.close();
         await closeAllQueues();
         await disconnectDB();
         await disconnectRedis();

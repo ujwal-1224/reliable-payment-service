@@ -12,6 +12,7 @@ const Payment = require('../src/models/Payment');
 const Account = require('../src/models/Account');
 const LedgerEntry = require('../src/models/LedgerEntry');
 const WebhookEvent = require('../src/models/WebhookEvent');
+const ReconciliationReport = require('../src/models/ReconciliationReport');
 const providerService = require('../src/services/provider.service');
 const { closeAllQueues } = require('../src/jobs/queues');
 
@@ -34,6 +35,7 @@ beforeAll(async () => {
     Account.init(),
     LedgerEntry.init(),
     WebhookEvent.init(),
+    ReconciliationReport.init(),
   ]);
 });
 
