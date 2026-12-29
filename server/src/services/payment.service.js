@@ -13,10 +13,12 @@
  *   - 422 Unprocessable Entity if the same key was reused with a different body
  */
 
+const mongoose = require('mongoose');
 const Payment = require('../models/Payment');
 const AppError = require('../utils/AppError');
 const { hashRequestBody } = require('../utils/crypto');
 const { PAYMENT_STATUS } = require('../utils/constants');
+const { canTransition, assertTransition } = require('./stateMachine');
 
 /**
  * Resolve provider order ID for a newly claimed payment.
@@ -168,7 +170,143 @@ const getPaymentById = async (userId, paymentId) => {
   return payment;
 };
 
+/**
+ * Run a callback inside a MongoDB transaction.
+ * Reuses an already-active external transaction if provided; otherwise starts
+ * a new session and runs session.withTransaction().
+ */
+const runInTransaction = async (externalSession, fn) => {
+  if (externalSession) {
+    if (externalSession.inTransaction()) {
+      return fn(externalSession);
+    }
+    let result;
+    await externalSession.withTransaction(async () => {
+      result = await fn(externalSession);
+    });
+    return result;
+  }
+
+  const session = await mongoose.startSession();
+  try {
+    let result;
+    await session.withTransaction(async () => {
+      result = await fn(session);
+    });
+    return result;
+  } finally {
+    await session.endSession();
+  }
+};
+
+/**
+ * Atomically transition a payment to `toStatus` inside a MongoDB transaction.
+ * Used by both API endpoints (capture/refund) and webhook processors.
+ *
+ * @param {string|ObjectId} paymentId
+ * @param {string} toStatus
+ * @param {ClientSession|null} [session]
+ * @param {object} [options]
+ * @param {string} [options.reason]
+ * @param {string} [options.providerPaymentId]
+ * @param {string|ObjectId} [options.userId]
+ * @param {boolean} [options.returnNullOnInvalid] - Return null instead of throwing on invalid transition
+ * @returns {Promise<Document|null>} Updated Payment document, or null if not matched
+ */
+const executeTransition = async (paymentId, toStatus, session = null, options = {}) => {
+  const {
+    reason = '',
+    providerPaymentId = null,
+    userId = null,
+    returnNullOnInvalid = false,
+  } = options;
+
+  return runInTransaction(session, async (txSession) => {
+    const lookupQuery = userId ? { _id: paymentId, userId } : { _id: paymentId };
+    const current = await Payment.findOne(lookupQuery).session(txSession);
+
+    if (!current) {
+      return null;
+    }
+
+    if (returnNullOnInvalid && !canTransition(current.status, toStatus)) {
+      return null;
+    }
+
+    assertTransition(current.status, toStatus);
+
+    const setFields = { status: toStatus };
+    if (providerPaymentId) {
+      setFields.providerPaymentId = providerPaymentId;
+    }
+
+    const historyEntry = {
+      from: current.status,
+      to: toStatus,
+      timestamp: new Date(),
+      reason: reason || `Transitioned from ${current.status} to ${toStatus}`,
+    };
+
+    // Atomic conditional update: succeeds only if status still equals what we validated
+    const updated = await Payment.findOneAndUpdate(
+      { _id: paymentId, status: current.status },
+      {
+        $set: setFields,
+        $push: { statusHistory: historyEntry },
+      },
+      { new: true, session: txSession }
+    );
+
+    if (!updated) {
+      return null;
+    }
+
+    return updated;
+  });
+};
+
+/**
+ * Shared helper for user-initiated state transitions (capture / refund).
+ */
+const transitionOwnedPayment = async (userId, paymentId, toStatus, reason) => {
+  await getPaymentById(userId, paymentId);
+
+  const updated = await exports.executeTransition(paymentId, toStatus, null, {
+    userId,
+    reason,
+  });
+
+  if (!updated) {
+    throw new AppError(
+      `Payment state changed concurrently; transition to '${toStatus}' could not be completed.`,
+      409,
+      'CONCURRENT_STATE_CONFLICT'
+    );
+  }
+
+  return updated;
+};
+
+const capturePayment = (userId, paymentId, { reason } = {}) =>
+  transitionOwnedPayment(
+    userId,
+    paymentId,
+    PAYMENT_STATUS.CAPTURED,
+    reason || 'Payment captured via API'
+  );
+
+const refundPayment = (userId, paymentId, { reason } = {}) =>
+  transitionOwnedPayment(
+    userId,
+    paymentId,
+    PAYMENT_STATUS.REFUNDED,
+    reason || 'Customer requested refund'
+  );
+
 exports.resolveProviderOrder = resolveProviderOrder;
 exports.createPayment = createPayment;
 exports.getPayments = getPayments;
 exports.getPaymentById = getPaymentById;
+exports.executeTransition = executeTransition;
+exports.capturePayment = capturePayment;
+exports.refundPayment = refundPayment;

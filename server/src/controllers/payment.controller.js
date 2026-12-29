@@ -55,8 +55,48 @@ const getPaymentById = async (req, res, next) => {
   }
 };
 
+const capturePayment = async (req, res, next) => {
+  try {
+    const payment = await paymentService.capturePayment(
+      req.user.id,
+      req.params.id,
+      req.body
+    );
+
+    res.status(200).json({
+      status: 'success',
+      data: {
+        payment,
+      },
+    });
+  } catch (err) {
+    next(err);
+  }
+};
+
+const refundPayment = async (req, res, next) => {
+  try {
+    const payment = await paymentService.refundPayment(
+      req.user.id,
+      req.params.id,
+      req.body
+    );
+
+    res.status(200).json({
+      status: 'success',
+      data: {
+        payment,
+      },
+    });
+  } catch (err) {
+    next(err);
+  }
+};
+
 module.exports = {
   createPayment,
   getPayments,
   getPaymentById,
+  capturePayment,
+  refundPayment,
 };

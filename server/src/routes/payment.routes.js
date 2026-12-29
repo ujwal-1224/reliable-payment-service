@@ -40,6 +40,13 @@ const paymentIdParamSchema = {
   }),
 };
 
+const transitionBodySchema = {
+  params: paymentIdParamSchema.params,
+  body: Joi.object({
+    reason: Joi.string().trim().min(1).max(255).optional(),
+  }),
+};
+
 // All payment routes require JWT authentication
 router.use(protect);
 
@@ -52,5 +59,7 @@ router.post(
 
 router.get('/', validate(listPaymentsSchema), paymentController.getPayments);
 router.get('/:id', validate(paymentIdParamSchema), paymentController.getPaymentById);
+router.post('/:id/capture', validate(transitionBodySchema), paymentController.capturePayment);
+router.post('/:id/refund', validate(transitionBodySchema), paymentController.refundPayment);
 
 module.exports = router;
