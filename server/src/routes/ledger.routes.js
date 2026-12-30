@@ -33,6 +33,7 @@ const getBalanceSchema = {
 
 router.use(protect);
 
+router.get('/accounts', ledgerController.getAccounts);
 router.get('/entries', validate(getEntriesSchema), ledgerController.getEntries);
 router.get('/balance/:accountId', validate(getBalanceSchema), ledgerController.getAccountBalance);
 

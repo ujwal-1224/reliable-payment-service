@@ -1,0 +1,15 @@
+# Failure Scenarios & Mitigations
+
+| Scenario | What Could Go Wrong | How This Service Handles It |
+|---|---|---|
+| **Client retries `POST /payments` due to timeout** | Double charge or duplicate Razorpay orders. | Compound unique index `{ userId, idempotencyKey }` + canonical SHA-256 `requestHash`. Replays return saved `200` response; reused key with different body returns `422`. |
+| **10 parallel identical `POST /payments` arrive** | Multiple requests slip past an app-level check before the first writes. | **Insert-first idempotency:** `Payment.create()` claims the key in MongoDB *before* calling Razorpay. Losers hit `E11000` and get `409` (if in-flight) or `200` (if complete). |
+| **Two concurrent capture or refund requests** | Double capture or double refund creates duplicate ledger entries. | `executeTransition()` uses atomic `Payment.findOneAndUpdate({ _id, status: expected })` inside `session.withTransaction()`. Only one writer succeeds; others fail with `409`. |
+| **Crash or DB error mid-capture** | Payment shows `captured` without ledger entries (or partial entries). | Status update, `statusHistory`, ledger writes, and `WebhookEvent.processedAt` execute inside **one** `session.withTransaction()`. Any error aborts everything. |
+| **Ledger calculation bug causes imbalance** | Silent money creation/destruction. | `ledgerService.recordEntries()` validates `sum(debits) === sum(credits)` and positive integers before insert, aborting the transaction on mismatch. |
+| **Provider refund succeeds, DB commit fails** | Razorpay refunded the customer, but our DB still says `captured`. | **Two recovery paths:** (1) Razorpay's `payment.refunded` webhook calls `executeTransition('refunded')` + reverses ledger entries; (2) Reconciliation flags `status_mismatch` for operator resolution. |
+| **Webhook replayed 5 times by Razorpay** | Duplicate transitions or duplicate ledger entries. | Triple-layered dedup: unique index on `WebhookEvent.eventId`, BullMQ `jobId = eventId`, and `processedAt` guard inside the transaction. |
+| **Out-of-order webhook (`captured` before `authorized`)** | Dropping the event loses money updates permanently. | Worker throws `OUT_OF_ORDER_WEBHOOK`, triggering BullMQ exponential backoff (`1s, 4s, 16s, 64s, 256s`). Once `payment.authorized` arrives, retry succeeds. |
+| **Server crashes between DB insert & Redis enqueue** | Event sits `pending` in MongoDB with no BullMQ job. | `webhookSweeper` scans for `pending` events older than 5 minutes and re-enqueues them with `jobId = eventId`. |
+| **Worker killed mid-job** | Job lost or double-processed on restart. | BullMQ detects stalled locks and re-queues to another worker; if DB already committed, the `processedAt` guard skips re-execution cleanly. |
+| **Float rounding errors / fee rate changes** | Fractional paise leak or broken refund reversals. | All amounts are integer paise/cents (`Math.round(amount * 0.02)`). Refunds look up and reverse the **original capture's** `LedgerEntry` amounts rather than recomputing. |

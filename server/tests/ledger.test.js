@@ -271,6 +271,17 @@ describe('Stage 4 Checkpoint: Double-Entry Ledger', () => {
 
       expect(adminEntries.status).toBe(200);
       expect(adminEntries.body.data.entries).toHaveLength(10); // 5 for p1 + 5 for p2
+
+      // Regular user sees only their own accounts via GET /api/ledger/accounts
+      const userAccs = await request(app)
+        .get('/api/ledger/accounts')
+        .set('Authorization', `Bearer ${userToken}`);
+      expect(userAccs.status).toBe(200);
+      expect(userAccs.body.data.accounts.every((a) => a.ownerId === user.id)).toBe(true);
+      const inrMerchant = userAccs.body.data.accounts.find(
+        (a) => a.type === ACCOUNT_TYPES.MERCHANT && a.currency === 'INR'
+      );
+      expect(inrMerchant.balance).toBe(980);
     });
   });
 });

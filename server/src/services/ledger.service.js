@@ -363,6 +363,57 @@ const getEntries = async (
   };
 };
 
+/**
+ * List accounts accessible to `requestingUser` along with their derived balances.
+ */
+const getAccountsWithBalances = async (requestingUser) => {
+  const filter =
+    requestingUser.role === ROLES.ADMIN
+      ? { $or: [{ ownerId: requestingUser.id }, { ownerId: null }] }
+      : { ownerId: requestingUser.id };
+
+  const accounts = await Account.find(filter).sort({ type: 1, currency: 1 });
+  const accountIds = accounts.map((a) => a._id);
+
+  const aggregates = accountIds.length
+    ? await LedgerEntry.aggregate([
+        { $match: { accountId: { $in: accountIds } } },
+        {
+          $group: {
+            _id: '$accountId',
+            totalCredits: {
+              $sum: {
+                $cond: [{ $eq: ['$direction', LEDGER_DIRECTIONS.CREDIT] }, '$amount', 0],
+              },
+            },
+            totalDebits: {
+              $sum: {
+                $cond: [{ $eq: ['$direction', LEDGER_DIRECTIONS.DEBIT] }, '$amount', 0],
+              },
+            },
+          },
+        },
+      ])
+    : [];
+
+  const aggMap = new Map(aggregates.map((row) => [row._id.toString(), row]));
+
+  return accounts.map((acc) => {
+    const agg = aggMap.get(acc._id.toString());
+    const totalCredits = agg ? agg.totalCredits : 0;
+    const totalDebits = agg ? agg.totalDebits : 0;
+    return {
+      accountId: acc._id,
+      type: acc.type,
+      ownerId: acc.ownerId,
+      currency: acc.currency,
+      totalCredits,
+      totalDebits,
+      balance: totalCredits - totalDebits,
+    };
+  });
+};
+
 exports.calculatePlatformFee = calculatePlatformFee;
 exports.ensureAccount = ensureAccount;
 exports.ensureSystemAccounts = ensureSystemAccounts;
@@ -372,3 +423,4 @@ exports.recordCaptureEntries = recordCaptureEntries;
 exports.recordRefundReversalEntries = recordRefundReversalEntries;
 exports.getAccountBalance = getAccountBalance;
 exports.getEntries = getEntries;
+exports.getAccountsWithBalances = getAccountsWithBalances;

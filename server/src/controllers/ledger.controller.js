@@ -32,7 +32,23 @@ const getAccountBalance = async (req, res, next) => {
   }
 };
 
+const getAccounts = async (req, res, next) => {
+  try {
+    const accounts = await ledgerService.getAccountsWithBalances(req.user);
+
+    res.status(200).json({
+      status: 'success',
+      data: {
+        accounts,
+      },
+    });
+  } catch (err) {
+    next(err);
+  }
+};
+
 module.exports = {
   getEntries,
   getAccountBalance,
+  getAccounts,
 };
