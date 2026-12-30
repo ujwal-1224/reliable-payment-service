@@ -205,7 +205,9 @@ describe('Stage 6 Checkpoint: BullMQ Workers, Retries, DLQ & Webhook Sweeper', (
         const job = await getWebhookQueue().getJob(capEventId);
         if (!job) return null;
         const isDone = await job.isCompleted();
-        return isDone ? job : null;
+        if (!isDone) return null;
+        const freshJob = await getWebhookQueue().getJob(capEventId);
+        return freshJob && freshJob.returnvalue ? freshJob : null;
       });
 
       expect(processSpy).toHaveBeenCalledTimes(2);
