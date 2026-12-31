@@ -110,8 +110,8 @@ payment-service/
 ### 1. Clone & Install Dependencies
 
 ```bash
-git clone <your-repo-url>
-cd payment-service
+git clone https://github.com/ujwal-1224/reliable-payment-service.git
+cd reliable-payment-service
 
 cd server && npm install
 cd ../client && npm install
